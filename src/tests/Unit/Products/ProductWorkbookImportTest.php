@@ -261,14 +261,19 @@ class ProductWorkbookImportTest extends TestCase
         $this->assertFalse($this->preview($this->workbook(['srno' => '']))['can_commit']);
     }
 
-    public function test_new_brands_are_explicit_permission_checked_and_reused_within_batch(): void
+    public function test_brand_names_are_planned_once_and_created_only_on_authorized_confirmation(): void
     {
-        $book = $this->workbook(['brandname' => 'New Brand'], 2);
+        $book = $this->workbook(['brandname' => '_x0004_ New Brand'], 3);
+        $book['rows'][1]['values']['brandname'] = 'NEW   brand';
+        $book['rows'][2]['values']['brandname'] = ' abb ';
         $preview = $this->preview($book);
-        $options = $this->options;
-        $options['brand_map'][$preview['brands'][0]['key']] = 'new';
-        $preview = $this->preview($book, $options);
+        $this->assertTrue($preview['can_commit']);
+        $this->assertSame(1, $preview['summary']['new_brands']);
+        $this->assertSame(['new', 5], array_column($preview['brands'], 'selected_id'));
+        $this->assertSame(['New Brand', 'New Brand', 'ABB'], array_column($preview['rows'], 'brand'));
+        $this->assertSame(1, DB::table('Products_Brands_Master_T')->count());
         $this->actor->brands = false;
+        $this->assertFalse($this->preview($book)['can_commit']);
         try {
             app(ProductImportService::class)->commit($preview['preview_token'], $this->actor);
             $this->fail('Expected permission rejection');
@@ -279,6 +284,31 @@ class ProductWorkbookImportTest extends TestCase
         $result = app(ProductImportService::class)->commit($preview['preview_token'], $this->actor);
         $this->assertSame(1, $result['brands_created']);
         $this->assertSame(2, DB::table('Products_Brands_Master_T')->count());
+        $this->assertSame(2, DB::table('Products_Master_T')->where('Product_Brand_Id', '<>', 5)->count());
+        $this->assertSame(1, DB::table('Products_Master_T')->where('Product_Brand_Id', 5)->count());
+    }
+
+    public function test_ambiguous_brand_names_require_a_match_and_stale_brand_choices_are_blocked(): void
+    {
+        DB::table('Products_Brands_Master_T')->insert(['id' => 6, 'Products_Brands_Name' => 'Abb']);
+        $book = $this->workbook();
+        $ambiguous = $this->preview($book);
+        $this->assertFalse($ambiguous['can_commit']);
+        $this->assertSame(0, $ambiguous['summary']['new_brands']);
+        $this->assertNull($ambiguous['brands'][0]['selected_id']);
+        $this->assertTrue($this->preview($book, [...$this->options, 'brand_map' => [$ambiguous['brands'][0]['key'] => 6]])['can_commit']);
+
+        $book = $this->workbook(['brandname' => '0']);
+        $pending = $this->preview($book);
+        $this->assertSame(1, $pending['summary']['new_brands']);
+        DB::table('Products_Brands_Master_T')->insert(['Products_Brands_Name' => '0']);
+        $this->expectExceptionCode(409);
+        try {
+            app(ProductImportService::class)->commit($pending['preview_token'], $this->actor);
+        } finally {
+            $this->assertSame(1, DB::table('Products_Brands_Master_T')->where('Products_Brands_Name', '0')->count());
+            $this->assertSame(0, DB::table('Products_Master_T')->count());
+        }
     }
 
     public function test_changed_catalogue_invalidates_preview_without_partial_writes(): void
@@ -286,7 +316,7 @@ class ProductWorkbookImportTest extends TestCase
         $preview = $this->preview($this->workbook());
         DB::table('Products_Brands_Master_T')->where('id', 5)->update(['Products_Brands_Name' => 'Changed']);
         $this->expectException(RuntimeException::class);
-        $this->expectExceptionCode(422);
+        $this->expectExceptionCode(409);
         try {
             app(ProductImportService::class)->commit($preview['preview_token'], $this->actor);
         } finally {
@@ -423,12 +453,18 @@ class ProductWorkbookImportTest extends TestCase
         DB::table('Products_Master_T')->where('id', $archived)->update(['Is_Active' => 1, 'deleted_at' => '2026-11-01']);
         $before = DB::table('Products_Master_T')->orderBy('id')->get()->toJson();
         $book = [...$this->workbook(['maxsalesrate' => '80', 'mainstore' => '9', 'cost' => ''], 3), 'inhouse_barcodes' => true];
+        $book['rows'][0]['values']['brandname'] = 'Replacement Brand';
+        $book['rows'][1]['values']['brandname'] = 'replacement brand';
         $preview = $this->preview($book, $options);
         $this->assertTrue($preview['can_commit']);
         $this->assertSame(['update', 'restore', 'add'], array_column($preview['rows'], 'action'));
+        $this->assertSame(['ABB', 'ABB'], array_column($preview['rows'], 'previous_brand'));
         $this->assertSame($before, DB::table('Products_Master_T')->orderBy('id')->get()->toJson());
         $result = $service->commit($preview['preview_token'], $this->actor);
         $this->assertSame([1, 1, 1], [$result['created'], $result['updated'], $result['restored']]);
+        $this->assertSame(1, $result['brands_created']);
+        $brandId = DB::table('Products_Brands_Master_T')->where('Products_Brands_Name', 'Replacement Brand')->value('id');
+        $this->assertEquals(2, DB::table('Products_Master_T')->where('Product_Brand_Id', $brandId)->count());
         $this->assertTrue($service->commit($preview['preview_token'], $this->actor)['idempotent']);
         $item = DB::table('Products_Master_T')->where('id', $archived)->first();
         $this->assertNull($item->deleted_at);
@@ -441,6 +477,26 @@ class ProductWorkbookImportTest extends TestCase
         $this->assertSame(2, $service->rollback($result['job_id'], $this->actor)['updates_reversed']);
         $this->assertSame($before, DB::table('Products_Master_T')->orderBy('id')->get()->toJson());
         $this->assertEquals(2, DB::table('Product_Stock_Movements_T')->count());
+        $this->assertFalse(DB::table('Products_Brands_Master_T')->where('id', $brandId)->exists());
+    }
+
+    public function test_undo_keeps_the_imported_brand_if_the_original_brand_was_deleted(): void
+    {
+        $service = app(ProductImportService::class);
+        $options = [...$this->options, 'match_inhouse' => true];
+        $book = [...$this->workbook(), 'inhouse_barcodes' => true];
+        $service->commit($this->preview($book, $options)['preview_token'], $this->actor);
+        $book['rows'][0]['values']['brandname'] = 'New Brand';
+        $batch = $service->commit($this->preview($book, $options)['preview_token'], $this->actor);
+        $brandId = DB::table('Products_Brands_Master_T')->where('Products_Brands_Name', 'New Brand')->sole()->id;
+        DB::table('Products_Brands_Master_T')->where('id', 5)->delete();
+        $this->expectExceptionCode(409);
+        try {
+            $service->rollback($batch['job_id'], $this->actor);
+        } finally {
+            $this->assertEquals($brandId, DB::table('Products_Master_T')->sole()->Product_Brand_Id);
+            $this->assertSame('committed', DB::table('Product_Import_Jobs_T')->where('id', $batch['job_id'])->value('Status'));
+        }
     }
 
     public function test_changed_update_target_requires_new_preview_and_later_stock_edits_block_undo(): void

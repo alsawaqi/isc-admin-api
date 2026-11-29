@@ -31,6 +31,11 @@ class ProductImportUndo
     // Called inside the same transaction and application lock as commit.
     public function remove(array $snapshot, object $actor): array
     {
+        $beforeUpdates = array_column($snapshot['updates'] ?? [], 'before');
+        $previousBrands = array_unique(array_filter(array_column($beforeUpdates, 'Product_Brand_Id'), fn ($id) => $id !== null));
+        if (count($this->rows('Products_Brands_Master_T', 'id', $previousBrands, true)) !== count($previousBrands)) {
+            throw new RuntimeException('Undo blocked: a previous product brand was deleted after this import.', 409);
+        }
         $ids = array_column($snapshot['products'], 'id');
         if ($this->rows('Products_Master_T', 'id', $ids, true) !== $snapshot['products']) {
             throw new RuntimeException('Undo blocked: an imported product was changed or removed. No products were removed.', 409);

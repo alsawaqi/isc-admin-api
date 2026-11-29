@@ -6,19 +6,23 @@ use Illuminate\Support\Facades\DB;
 
 class ProductImportAnalysis
 {
-    public function lookups(): array
+    public function lookups(bool $lockBrands = false): array
     {
+        $brands = DB::table('Products_Brands_Master_T')->orderBy('Products_Brands_Name');
+        if ($lockBrands) {
+            $brands->lockForUpdate();
+        }
         return [
             'types' => DB::table('Products_Types_Master_T')->orderBy('Product_Types_Name')->get(['id', 'Product_Types_Name as name'])->all(),
-            'brands' => DB::table('Products_Brands_Master_T')->orderBy('Products_Brands_Name')->get(['id', 'Products_Brands_Name as name'])->all(),
+            'brands' => $brands->get(['id', 'Products_Brands_Name as name'])->all(),
         ];
     }
 
-    public function analyze(array $workbook, array $options, bool $lock = false): array
+    public function analyze(array $workbook, array $options, bool $lock = false, bool $canCreateBrands = true): array
     {
-        $lookups = $this->lookups();
+        $lookups = $this->lookups($lock);
         $brands = collect($lookups['brands'])->keyBy('id');
-        $brandNames = collect($lookups['brands'])->groupBy(fn ($b) => ProductImportWorkbook::key($b->name));
+        $brandNames = $brands->groupBy(fn ($b) => mb_strtolower(self::brandName($b->name)));
         $categories = DB::table('Products_Sub_Sub_Department_T as l')
             ->join('Products_Sub_Department_T as s', 's.id', '=', 'l.Product_Sub_Department_Id')
             ->join('Products_Departments_T as d', 'd.id', '=', 's.Products_Departments_Id')
@@ -44,6 +48,7 @@ class ProductImportAnalysis
         foreach ($workbook['rows'] as $index => $raw) {
             $v = $raw['values'];
             $v['srno'] = $skuValues[$index];
+            $v['brandname'] = self::brandName($v['brandname']);
             $row = $raw['row'];
             $code = self::identifier($v['barcode']);
             $sku = self::identifier($v['srno']);
@@ -91,15 +96,28 @@ class ProductImportAnalysis
                 $categoryGroups[$catKey] = ['key' => $catKey, 'source' => implode(' / ', [$v['maingroups'], $v['subgroup'], $v['subsubgroup']]), 'selected_id' => $category?->id,
                     'options' => $candidates->take(50)->map(fn ($c) => ['id' => $c->id, 'name' => "{$c->main} / {$c->sub} / {$c->leaf}"])->all()];
             }
-            $brandKey = hash('sha256', ProductImportWorkbook::key($v['brandname']));
-            $mappedBrand = $options['brand_map'][$brandKey] ?? null;
-            $brandMatches = $brandNames->get(ProductImportWorkbook::key($v['brandname']), collect());
-            $brand = $mappedBrand && $mappedBrand !== 'new' ? $brands->get((int) $mappedBrand) : ($brandMatches->count() === 1 ? $brandMatches->first() : null);
-            $createBrand = ! $target && ! $brand && $mappedBrand === 'new' && $brandMatches->isEmpty() && $v['brandname'] !== '';
-            if (! $target && ! $brand && ! $createBrand) {
-                $add('error', 'brand', 'Choose an existing brand or explicitly create this brand.');
+            $brandNameKey = mb_strtolower($v['brandname']);
+            $brandKey = hash('sha256', $brandNameKey);
+            if (! isset($brandGroups[$brandKey])) {
+                $mapped = $options['brand_map'][$brandKey] ?? null;
+                $matches = $brandNames->get($brandNameKey, collect());
+                $selected = match (true) {
+                    $mapped !== null && $mapped !== 'new' => $brands->get((int) $mapped)?->id,
+                    $matches->count() === 1 => $matches->first()->id,
+                    $matches->isEmpty() && $v['brandname'] !== '' => 'new',
+                    default => null,
+                };
+                $brandGroups[$brandKey] = ['key' => $brandKey, 'source' => $v['brandname'], 'selected_id' => $selected];
             }
-            $brandGroups[$brandKey] = ['key' => $brandKey, 'source' => $v['brandname'], 'selected_id' => $brand?->id ?? ($createBrand ? 'new' : null)];
+            $plan = $brandGroups[$brandKey];
+            $newBrand = $plan['selected_id'] === 'new' ? $plan['source'] : null;
+            $brand = $brands->get($plan['selected_id']);
+            if ($newBrand !== null && ! $canCreateBrands) {
+                $add('error', 'brand', 'Creating this brand requires the product brands permission. You can select an existing brand.');
+            } elseif ($plan['selected_id'] === null && $v['brandname'] !== '') {
+                $add('error', 'brand', 'Choose an existing brand to resolve this match.');
+            }
+            $changeBrand = $target && ($newBrand !== null || ($brand && (int) $brand->id !== (int) $target->Product_Brand_Id));
             if (($code !== '' && $codeCounts[$code] > 1) || ($sku !== '' && $skuCounts[$sku] > 1)) {
                 $add('error', 'identity', 'Duplicate SKU or barcode within this workbook.');
             }
@@ -154,11 +172,12 @@ class ProductImportAnalysis
             }
             $rows[] = [...($hasRowTypes ? ['product_type' => $v['producttype']] : []), 'action' => $action, 'target_id' => $target?->id,
                 ...($fillMissingSku ? ['fill_missing_sku' => true] : []),
+                ...($changeBrand ? ['previous_brand' => $brands->get($target->Product_Brand_Id)?->name] : []),
                 'target_version' => $target ? hash('sha256', json_encode($target, JSON_THROW_ON_ERROR)) : null,
                 'row' => $row, 'sku' => $v['srno'], 'name' => $v['productname'], 'description' => $v['productdescription'], 'barcode' => $v['barcode'],
                 'stock' => $stock, 'price' => $price, 'minimum' => $minimum, 'cost' => $cost, 'type_id' => $typeId,
-                'category' => $category ? (array) $category : null, 'brand_id' => $brand?->id, 'new_brand' => $createBrand ? $v['brandname'] : null,
-                'brand' => $brand?->name ?? $v['brandname'], 'issues' => $rowIssues, 'valid' => ! collect($rowIssues)->contains('severity', 'error')];
+                'category' => $category ? (array) $category : null, 'brand_id' => $brand?->id, 'new_brand' => $newBrand,
+                'brand' => $brand?->name ?? $plan['source'], 'issues' => $rowIssues, 'valid' => ! collect($rowIssues)->contains('severity', 'error')];
             array_push($issues, ...$rowIssues);
         }
         $errors = collect($issues)->where('severity', 'error')->count();
@@ -168,12 +187,19 @@ class ProductImportAnalysis
             'can_commit' => $errors === 0, 'summary' => ['total' => count($rows), 'valid' => collect($rows)->where('valid', true)->count(), 'errors' => $errors,
                 'add' => $ready->where('action', 'add')->count(), 'update' => $ready->where('action', 'update')->count(),
                 'restore' => $ready->where('action', 'restore')->count(), 'blocked' => count($rows) - $ready->count(),
-                'warnings' => collect($issues)->where('severity', 'warning')->count(), 'new_brands' => count(array_unique(array_filter(array_column($rows, 'new_brand'))))]];
+                'warnings' => collect($issues)->where('severity', 'warning')->count(), 'new_brands' => collect($brandGroups)->whereStrict('selected_id', 'new')->count()]];
     }
 
     public function digest(array $analysis): string
     {
         return hash('sha256', json_encode($analysis['rows'], JSON_THROW_ON_ERROR));
+    }
+
+    private static function brandName(string $name): string
+    {
+        $name = trim(preg_replace('/\s+/u', ' ', $name));
+        // Some Excel exports prefix labels with an OOXML-escaped control character.
+        return preg_replace('/^(?:_x00[01][0-9a-f]_ *)+/i', '', $name);
     }
 
     private function resolveSku(array $values, bool $inhouse, array $products): string

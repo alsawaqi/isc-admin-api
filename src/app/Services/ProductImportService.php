@@ -17,7 +17,7 @@ class ProductImportService
 
     public function preview(array $workbook, array $options, object $actor, string $name, string $hash): array
     {
-        $analysis = $this->analysis->analyze($workbook, $options);
+        $analysis = $this->analysis->analyze($workbook, $options, canCreateBrands: $actor->can('product brands'));
         $token = (string) Str::uuid();
         $expires = now()->addMinutes(30);
         DB::table('Product_Import_Jobs_T')->insert([
@@ -70,12 +70,8 @@ class ProductImportService
             $updates = [];
             $newBrands = [];
             foreach ($analysis['rows'] as $row) {
-                if ($row['action'] !== 'add') {
-                    $updates[] = $this->updateProduct($row, $actor, $job->id);
-                    continue;
-                }
                 $brandId = $row['brand_id'];
-                if ($row['new_brand']) {
+                if ($row['new_brand'] !== null) {
                     $brandKey = ProductImportWorkbook::key($row['new_brand']);
                     if (! isset($newBrands[$brandKey])) {
                         $newBrands[$brandKey] = ProductBrands::create([
@@ -85,6 +81,11 @@ class ProductImportService
                         ])->id;
                     }
                     $brandId = $newBrands[$brandKey];
+                }
+                if ($row['action'] !== 'add') {
+                    $row['brand_id'] = $brandId;
+                    $updates[] = $this->updateProduct($row, $actor, $job->id);
+                    continue;
                 }
                 $product = ProductMaster::create([
                     'Product_Code' => CodeGenerator::createCode('PROD', 'Products_Master_T', 'Product_Code'),
@@ -126,6 +127,10 @@ class ProductImportService
         $fields = ['Product_Price', 'Minimum_Selling_Price', 'Product_Cost', 'Product_Stock', 'Status', 'updated_at'];
         $changes = ['Product_Price' => $row['price'], 'Minimum_Selling_Price' => $row['minimum'],
             'Product_Cost' => $row['cost'], 'Product_Stock' => $row['stock'], 'updated_at' => now()];
+        if (array_key_exists('previous_brand', $row)) {
+            $fields[] = 'Product_Brand_Id';
+            $changes['Product_Brand_Id'] = $row['brand_id'];
+        }
         if (! empty($row['fill_missing_sku'])) {
             $fields[] = 'Product_Sku';
             $changes['Product_Sku'] = $row['sku'];
