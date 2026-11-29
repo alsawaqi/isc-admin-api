@@ -186,6 +186,81 @@ class ProductWorkbookImportTest extends TestCase
         $this->assertFalse($this->preview($this->workbook())['can_commit']);
     }
 
+    public function test_blank_skus_preview_consistently_and_persist_on_add_update_and_restore(): void
+    {
+        $service = app(ProductImportService::class);
+        $options = [...$this->options, 'match_inhouse' => true];
+        $book = [...$this->workbook(['srno' => ''], 3), 'inhouse_barcodes' => true];
+        $book['rows'][2]['values']['srno'] = '001-Original';
+        $preview = $this->preview($book, $options);
+        $this->assertTrue($preview['can_commit']);
+        $expected = array_column($preview['rows'], 'sku');
+        $this->assertMatchesRegularExpression('/^AUTO-[0-9A-F]{16}$/D', $expected[0]);
+        $this->assertNotSame($expected[0], $expected[1]);
+        $this->assertSame('001-Original', $expected[2]);
+        $reordered = [...$book, 'rows' => array_reverse($book['rows'])];
+        $this->assertSame(array_reverse($expected), array_column($this->preview($reordered, $options)['rows'], 'sku'));
+        $service->commit($preview['preview_token'], $this->actor);
+        $catalogue = DB::table('Products_Master_T');
+        $this->assertSame($expected, $catalogue->orderBy('id')->pluck('Product_Sku')->all());
+
+        $book['rows'][2]['values']['srno'] = '';
+        $catalogue->where('Product_Sku', '001-Original')->update(['deleted_at' => now(), 'Is_Active' => true]);
+        $again = $this->preview($book, $options);
+        $this->assertTrue($again['can_commit']);
+        $this->assertSame(['update', 'update', 'restore'], array_column($again['rows'], 'action'));
+        $this->assertSame($expected, array_column($again['rows'], 'sku'));
+        $result = $service->commit($again['preview_token'], $this->actor);
+        $this->assertSame([0, 2, 1], [$result['created'], $result['updated'], $result['restored']]);
+        $this->assertSame($expected, DB::table('Products_Master_T')->orderBy('id')->pluck('Product_Sku')->all());
+        $this->assertFalse((bool) $catalogue->value('Is_Active'));
+    }
+
+    public function test_an_existing_product_without_a_sku_can_receive_one_and_undo_restores_null(): void
+    {
+        $options = [...$this->options, 'match_inhouse' => true];
+        $book = [...$this->workbook(['srno' => '']), 'inhouse_barcodes' => true];
+        DB::table('Products_Master_T')->insert(['Product_Code' => 'old', 'Inhouse_Barcode_Source' => 'CODE-0']);
+        $preview = $this->preview($book, $options);
+        $this->assertTrue($preview['can_commit']);
+        $this->assertSame('update', $preview['rows'][0]['action']);
+        $service = app(ProductImportService::class);
+        $result = $service->commit($preview['preview_token'], $this->actor);
+        $this->assertSame($preview['rows'][0]['sku'], DB::table('Products_Master_T')->sole()->Product_Sku);
+        $service->rollback($result['job_id'], $this->actor);
+        $this->assertNull(DB::table('Products_Master_T')->sole()->Product_Sku);
+
+        $retry = $service->commit($this->preview($book, $options)['preview_token'], $this->actor);
+        DB::table('Products_Master_T')->update(['Product_Sku' => 'Later-Edit']);
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionCode(409);
+        try {
+            $service->rollback($retry['job_id'], $this->actor);
+        } finally {
+            $this->assertSame('Later-Edit', DB::table('Products_Master_T')->sole()->Product_Sku);
+        }
+    }
+
+    public function test_blank_skus_preserve_barcode_and_sku_ownership_checks(): void
+    {
+        $options = [...$this->options, 'match_inhouse' => true];
+        $book = [...$this->workbook(['srno' => ''], 2), 'inhouse_barcodes' => true];
+        $sku = $this->preview($book, $options)['rows'][0]['sku'];
+        $book['rows'][1]['values']['srno'] = $sku;
+        $this->assertFalse($this->preview($book, $options)['can_commit']);
+        $book['rows'][1]['values']['srno'] = '';
+        $book['rows'][1]['values']['barcode'] = 'code-0';
+        $this->assertFalse($this->preview($book, $options)['can_commit']);
+        $book['rows'] = [$book['rows'][0]];
+        DB::table('Products_Master_T')->insert(['Product_Code' => 'other', 'Product_Sku' => $sku]);
+        $this->assertFalse($this->preview($book, $options)['can_commit']);
+        DB::table('Products_Master_T')->update(['Inhouse_Barcode_Source' => 'CODE-0', 'Vendor_Id' => 9]);
+        $this->assertFalse($this->preview($book, $options)['can_commit']);
+        $book['rows'][0]['values']['barcode'] = '';
+        $this->assertFalse($this->preview($book, $options)['can_commit']);
+        $this->assertFalse($this->preview($this->workbook(['srno' => '']))['can_commit']);
+    }
+
     public function test_new_brands_are_explicit_permission_checked_and_reused_within_batch(): void
     {
         $book = $this->workbook(['brandname' => 'New Brand'], 2);

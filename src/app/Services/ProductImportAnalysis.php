@@ -27,10 +27,10 @@ class ProductImportAnalysis
         $paths = $categories->groupBy(fn ($c) => ProductImportWorkbook::categoryKey(['maingroups' => $c->main, 'subgroup' => $c->sub, 'subsubgroup' => $c->leaf]));
         $inhouse = $workbook['inhouse_barcodes'] ?? false;
         $codes = array_column(array_column($workbook['rows'], 'values'), 'barcode');
-        $skuValues = array_column(array_column($workbook['rows'], 'values'), 'srno');
         $supplierCodes = $this->matches('Product_Supplier_BarCode_T', 'Supplier_Barcode', $codes, ['Products_Id'], $lock);
-        $skus = $this->matches('Products_Master_T', 'Product_Sku', $skuValues, ['id'], $lock);
         $products = $inhouse ? $this->matches('Products_Master_T', 'Inhouse_Barcode_Source', $codes, ['*'], $lock) : [];
+        $skuValues = array_map(fn ($raw) => $this->resolveSku($raw['values'], $inhouse, $products), $workbook['rows']);
+        $skus = $this->matches('Products_Master_T', 'Product_Sku', $skuValues, ['id'], $lock);
         $codeCounts = array_count_values(array_map(self::identifier(...), $codes));
         $skuCounts = array_count_values(array_map(self::identifier(...), $skuValues));
         $issues = [];
@@ -41,13 +41,15 @@ class ProductImportAnalysis
             $issues[] = $this->issue(0, 'error', 'product_type', 'Choose a product type for this import.');
         }
         $categoryGroups = $brandGroups = $rows = [];
-        foreach ($workbook['rows'] as $raw) {
+        foreach ($workbook['rows'] as $index => $raw) {
             $v = $raw['values'];
+            $v['srno'] = $skuValues[$index];
             $row = $raw['row'];
             $code = self::identifier($v['barcode']);
             $sku = self::identifier($v['srno']);
             $matchesByCode = $products[$code] ?? [];
             $target = count($matchesByCode) === 1 ? $matchesByCode[0] : null;
+            $fillMissingSku = $target && $raw['values']['srno'] === '' && $sku !== '' && trim((string) $target->Product_Sku) === '';
             $action = $target ? ($target->deleted_at === null ? 'update' : 'restore') : 'add';
             $rowIssues = [];
             $add = function ($severity, $field, $message) use (&$rowIssues, $row) {
@@ -98,7 +100,7 @@ class ProductImportAnalysis
                 $add('error', 'brand', 'Choose an existing brand or explicitly create this brand.');
             }
             $brandGroups[$brandKey] = ['key' => $brandKey, 'source' => $v['brandname'], 'selected_id' => $brand?->id ?? ($createBrand ? 'new' : null)];
-            if ($codeCounts[$code] > 1 || $skuCounts[$sku] > 1) {
+            if (($code !== '' && $codeCounts[$code] > 1) || ($sku !== '' && $skuCounts[$sku] > 1)) {
                 $add('error', 'identity', 'Duplicate SKU or barcode within this workbook.');
             }
             if ($target && empty($options['match_inhouse'])) {
@@ -107,7 +109,7 @@ class ProductImportAnalysis
             if (count($matchesByCode) > 1) {
                 $add('error', 'barcode', 'This in-house barcode matches multiple products.');
             }
-            if ($target && ($target->Vendor_Id !== null || self::identifier((string) $target->Product_Sku) !== $sku)) {
+            if ($target && ($target->Vendor_Id !== null || (! $fillMissingSku && self::identifier((string) $target->Product_Sku) !== $sku))) {
                 $add('error', 'srno', 'This barcode belongs to another SKU or a vendor product.');
             }
             foreach ($supplierCodes[$code] ?? [] as $supplier) {
@@ -151,6 +153,7 @@ class ProductImportAnalysis
                 $add('warning', 'cost', 'Cost is missing and will remain empty.');
             }
             $rows[] = [...($hasRowTypes ? ['product_type' => $v['producttype']] : []), 'action' => $action, 'target_id' => $target?->id,
+                ...($fillMissingSku ? ['fill_missing_sku' => true] : []),
                 'target_version' => $target ? hash('sha256', json_encode($target, JSON_THROW_ON_ERROR)) : null,
                 'row' => $row, 'sku' => $v['srno'], 'name' => $v['productname'], 'description' => $v['productdescription'], 'barcode' => $v['barcode'],
                 'stock' => $stock, 'price' => $price, 'minimum' => $minimum, 'cost' => $cost, 'type_id' => $typeId,
@@ -171,6 +174,25 @@ class ProductImportAnalysis
     public function digest(array $analysis): string
     {
         return hash('sha256', json_encode($analysis['rows'], JSON_THROW_ON_ERROR));
+    }
+
+    private function resolveSku(array $values, bool $inhouse, array $products): string
+    {
+        $code = self::identifier($values['barcode']);
+        if ($values['srno'] !== '' || ! $inhouse || $code === '') {
+            return $values['srno'];
+        }
+        $matches = $products[$code] ?? [];
+        if (count($matches) > 1) {
+            return '';
+        }
+        $existing = (string) ($matches[0]->Product_Sku ?? '');
+        if (trim($existing) !== '') {
+            return $existing;
+        }
+
+        // Revalidation at confirmation must reproduce the SKU shown in preview.
+        return 'AUTO-'.strtoupper(substr(hash('sha256', $code), 0, 16));
     }
 
     private function money(string $value, int $places): ?string

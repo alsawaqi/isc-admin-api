@@ -126,6 +126,10 @@ class ProductImportService
         $fields = ['Product_Price', 'Minimum_Selling_Price', 'Product_Cost', 'Product_Stock', 'Status', 'updated_at'];
         $changes = ['Product_Price' => $row['price'], 'Minimum_Selling_Price' => $row['minimum'],
             'Product_Cost' => $row['cost'], 'Product_Stock' => $row['stock'], 'updated_at' => now()];
+        if (! empty($row['fill_missing_sku'])) {
+            $fields[] = 'Product_Sku';
+            $changes['Product_Sku'] = $row['sku'];
+        }
         if (isset($row['product_type'])) {
             $fields[] = 'Product_Type_Id';
             $changes['Product_Type_Id'] = $row['type_id'];
@@ -139,12 +143,13 @@ class ProductImportService
         $before = (array) $query->first($fields);
         $changes['Status'] = $before['Status'] === 'discontinued' ? 'discontinued' : ($row['stock'] > 0 ? 'available' : 'out_of_stock');
         $query->update($changes);
-        $delta = $row['stock'] - (int) $before['Product_Stock'];
+        $previousStock = (int) $before['Product_Stock'];
+        $delta = $row['stock'] - $previousStock;
         $movementId = null;
         if ($delta !== 0) {
             $movementId = ProductStockMovement::create([
                 'Products_Id' => $row['target_id'], 'Vendor_Id' => null, 'Movement_Type' => 'set',
-                'Quantity_Delta' => $delta, 'Quantity' => abs($delta), 'Previous_Stock' => $before['Product_Stock'],
+                'Quantity_Delta' => $delta, 'Quantity' => abs($delta), 'Previous_Stock' => $previousStock,
                 'New_Stock' => $row['stock'], 'Actor_Type' => 'admin', 'Actor_Id' => $actor->id,
                 'Actor_Name' => $actor->User_Name ?? null, 'Notes' => "Workbook import {$jobId}, Excel row {$row['row']}.",
             ])->id;
