@@ -18,7 +18,7 @@ class ProductImportAnalysis
         ];
     }
 
-    public function analyze(array $workbook, array $options, bool $lock = false, bool $canCreateBrands = true): array
+    public function analyze(array $workbook, array $options, string $fileHash, bool $lock = false): array
     {
         $lookups = $this->lookups($lock);
         $brands = collect($lookups['brands'])->keyBy('id');
@@ -33,8 +33,8 @@ class ProductImportAnalysis
         $codes = array_column(array_column($workbook['rows'], 'values'), 'barcode');
         $supplierCodes = $this->matches('Product_Supplier_BarCode_T', 'Supplier_Barcode', $codes, ['Products_Id'], $lock);
         $products = $inhouse ? $this->matches('Products_Master_T', 'Inhouse_Barcode_Source', $codes, ['*'], $lock) : [];
-        $skuValues = array_map(fn ($raw) => $this->resolveSku($raw['values'], $inhouse, $products), $workbook['rows']);
-        $skus = $this->matches('Products_Master_T', 'Product_Sku', $skuValues, ['id'], $lock);
+        $skuValues = array_map(fn ($raw) => $this->resolveSku($raw, $inhouse, $products, $fileHash), $workbook['rows']);
+        $skus = $this->matches('Products_Master_T', 'Product_Sku', $skuValues, ['*'], $lock);
         $codeCounts = array_count_values(array_map(self::identifier(...), $codes));
         $skuCounts = array_count_values(array_map(self::identifier(...), $skuValues));
         $issues = [];
@@ -54,6 +54,14 @@ class ProductImportAnalysis
             $sku = self::identifier($v['srno']);
             $matchesByCode = $products[$code] ?? [];
             $target = count($matchesByCode) === 1 ? $matchesByCode[0] : null;
+            $skuOwners = $skus[$sku] ?? [];
+            if ($inhouse && ! $matchesByCode && count($skuOwners) === 1) {
+                $owner = $skuOwners[0];
+                if ($code === '' || ($raw['values']['srno'] !== '' && trim((string) $owner->Inhouse_Barcode_Source) === '')) {
+                    $target = $owner;
+                }
+            }
+            $attachBarcode = $target && $code !== '' && ! $matchesByCode;
             $fillMissingSku = $target && $raw['values']['srno'] === '' && $sku !== '' && trim((string) $target->Product_Sku) === '';
             $action = $target ? ($target->deleted_at === null ? 'update' : 'restore') : 'add';
             $rowIssues = [];
@@ -67,8 +75,8 @@ class ProductImportAnalysis
                     $add('error', 'producttype', 'Enter a valid catalogue product type in the Product type column.');
                 }
             }
-            foreach (['srno', 'maingroups', 'subgroup', 'subsubgroup', 'brandname', 'productname', 'productdescription', 'barcode'] as $field) {
-                if ($v[$field] === '') {
+            foreach (['srno', 'maingroups', 'subgroup', 'subsubgroup', 'productname', 'productdescription', 'barcode'] as $field) {
+                if ($v[$field] === '' && ! ($field === 'barcode' && $inhouse)) {
                     $add('error', $field, "{$field} is required.");
                 }
                 if (mb_strlen($v[$field]) > ($field === 'productdescription' ? 10000 : 255)) {
@@ -99,25 +107,18 @@ class ProductImportAnalysis
             $brandNameKey = mb_strtolower($v['brandname']);
             $brandKey = hash('sha256', $brandNameKey);
             if (! isset($brandGroups[$brandKey])) {
-                $mapped = $options['brand_map'][$brandKey] ?? null;
                 $matches = $brandNames->get($brandNameKey, collect());
-                $selected = match (true) {
-                    $mapped !== null && $mapped !== 'new' => $brands->get((int) $mapped)?->id,
-                    $matches->count() === 1 => $matches->first()->id,
-                    $matches->isEmpty() && $v['brandname'] !== '' => 'new',
-                    default => null,
-                };
-                $brandGroups[$brandKey] = ['key' => $brandKey, 'source' => $v['brandname'], 'selected_id' => $selected];
+                $ambiguous = $brandNameKey !== '' && $matches->count() > 1;
+                $selected = $ambiguous ? $matches->firstWhere('id', $options['brand_map'][$brandKey] ?? null) : $matches->first();
+                $brandGroups[$brandKey] = ['key' => $brandKey, 'source' => $v['brandname'], 'selected_id' => $brandNameKey !== '' ? $selected?->id : null,
+                    'candidates' => $ambiguous ? $matches->values()->all() : []];
             }
             $plan = $brandGroups[$brandKey];
-            $newBrand = $plan['selected_id'] === 'new' ? $plan['source'] : null;
             $brand = $brands->get($plan['selected_id']);
-            if ($newBrand !== null && ! $canCreateBrands) {
-                $add('error', 'brand', 'Creating this brand requires the product brands permission. You can select an existing brand.');
-            } elseif ($plan['selected_id'] === null && $v['brandname'] !== '') {
-                $add('error', 'brand', 'Choose an existing brand to resolve this match.');
+            if ($plan['candidates'] && ! $brand) {
+                $add('error', 'brand', 'Several catalogue brands have this name. Select the matching record.');
             }
-            $changeBrand = $target && ($newBrand !== null || ($brand && (int) $brand->id !== (int) $target->Product_Brand_Id));
+            $changeBrand = $target && (string) $brand?->id !== (string) $target->Product_Brand_Id;
             if (($code !== '' && $codeCounts[$code] > 1) || ($sku !== '' && $skuCounts[$sku] > 1)) {
                 $add('error', 'identity', 'Duplicate SKU or barcode within this workbook.');
             }
@@ -171,13 +172,14 @@ class ProductImportAnalysis
                 $add('warning', 'cost', 'Cost is missing and will remain empty.');
             }
             $rows[] = [...($hasRowTypes ? ['product_type' => $v['producttype']] : []), 'action' => $action, 'target_id' => $target?->id,
+                ...($attachBarcode ? ['attach_barcode' => true] : []),
                 ...($fillMissingSku ? ['fill_missing_sku' => true] : []),
                 ...($changeBrand ? ['previous_brand' => $brands->get($target->Product_Brand_Id)?->name] : []),
                 'target_version' => $target ? hash('sha256', json_encode($target, JSON_THROW_ON_ERROR)) : null,
-                'row' => $row, 'sku' => $v['srno'], 'name' => $v['productname'], 'description' => $v['productdescription'], 'barcode' => $v['barcode'],
+                'row' => $row, 'sku' => $v['srno'], 'name' => $v['productname'], 'description' => $v['productdescription'], 'barcode' => $code !== '' ? $v['barcode'] : $target?->Inhouse_Barcode_Source,
                 'stock' => $stock, 'price' => $price, 'minimum' => $minimum, 'cost' => $cost, 'type_id' => $typeId,
-                'category' => $category ? (array) $category : null, 'brand_id' => $brand?->id, 'new_brand' => $newBrand,
-                'brand' => $brand?->name ?? $plan['source'], 'issues' => $rowIssues, 'valid' => ! collect($rowIssues)->contains('severity', 'error')];
+                'category' => $category ? (array) $category : null, 'brand_id' => $brand?->id, 'new_brand' => null,
+                'brand' => $brand?->name, 'issues' => $rowIssues, 'valid' => ! collect($rowIssues)->contains('severity', 'error')];
             array_push($issues, ...$rowIssues);
         }
         $errors = collect($issues)->where('severity', 'error')->count();
@@ -187,7 +189,7 @@ class ProductImportAnalysis
             'can_commit' => $errors === 0, 'summary' => ['total' => count($rows), 'valid' => collect($rows)->where('valid', true)->count(), 'errors' => $errors,
                 'add' => $ready->where('action', 'add')->count(), 'update' => $ready->where('action', 'update')->count(),
                 'restore' => $ready->where('action', 'restore')->count(), 'blocked' => count($rows) - $ready->count(),
-                'warnings' => collect($issues)->where('severity', 'warning')->count(), 'new_brands' => collect($brandGroups)->whereStrict('selected_id', 'new')->count()]];
+                'warnings' => collect($issues)->where('severity', 'warning')->count(), 'new_brands' => 0]];
     }
 
     public function digest(array $analysis): string
@@ -202,11 +204,15 @@ class ProductImportAnalysis
         return preg_replace('/^(?:_x00[01][0-9a-f]_ *)+/i', '', $name);
     }
 
-    private function resolveSku(array $values, bool $inhouse, array $products): string
+    private function resolveSku(array $raw, bool $inhouse, array $products, string $fileHash): string
     {
+        $values = $raw['values'];
         $code = self::identifier($values['barcode']);
-        if ($values['srno'] !== '' || ! $inhouse || $code === '') {
+        if ($values['srno'] !== '' || ! $inhouse) {
             return $values['srno'];
+        }
+        if ($code === '') {
+            return 'XLS-'.strtoupper(substr(hash('sha256', $fileHash.':'.$raw['row']), 0, 24));
         }
         $matches = $products[$code] ?? [];
         if (count($matches) > 1) {
@@ -248,7 +254,7 @@ class ProductImportAnalysis
     private function matches(string $table, string $column, array $values, array $fields, bool $lock): array
     {
         $matches = [];
-        $keys = array_unique(array_map(self::identifier(...), $values));
+        $keys = array_unique(array_filter(array_map(self::identifier(...), $values), fn ($key) => $key !== ''));
         foreach (array_chunk($keys, 500) as $chunk) {
             $query = DB::table($table)->whereIn(DB::raw("LOWER(LTRIM(RTRIM([$column])))"), $chunk);
             if ($lock) {

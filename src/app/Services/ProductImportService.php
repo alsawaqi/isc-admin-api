@@ -3,7 +3,6 @@
 namespace App\Services;
 
 use App\Helpers\CodeGenerator;
-use App\Models\ProductBrands;
 use App\Models\ProductMaster;
 use App\Models\ProductsBarcodes;
 use App\Models\ProductStockMovement;
@@ -17,7 +16,7 @@ class ProductImportService
 
     public function preview(array $workbook, array $options, object $actor, string $name, string $hash): array
     {
-        $analysis = $this->analysis->analyze($workbook, $options, canCreateBrands: $actor->can('product brands'));
+        $analysis = $this->analysis->analyze($workbook, $options, $hash);
         $token = (string) Str::uuid();
         $expires = now()->addMinutes(30);
         DB::table('Product_Import_Jobs_T')->insert([
@@ -56,41 +55,24 @@ class ProductImportService
                 throw new RuntimeException('This preview expired. Preview the workbook again.', 409);
             }
             $payload = json_decode($job->Payload, true, 512, JSON_THROW_ON_ERROR);
-            $analysis = $this->analysis->analyze($payload['workbook'], $payload['options'], true);
+            $analysis = $this->analysis->analyze($payload['workbook'], $payload['options'], $job->File_Sha256, true);
             if (! $analysis['can_commit']) {
                 throw new RuntimeException('The workbook has errors or the catalogue changed. Preview it again before importing.', 422);
             }
             if (! hash_equals($job->Plan_Digest, $this->analysis->digest($analysis))) {
                 throw new RuntimeException('The catalogue changed after preview. Review a fresh preview.', 409);
             }
-            if ($analysis['summary']['new_brands'] > 0 && ! $actor->can('product brands')) {
-                throw new RuntimeException('Creating brands requires the product brands permission.', 403);
-            }
             $ids = [];
             $updates = [];
-            $newBrands = [];
             foreach ($analysis['rows'] as $row) {
-                $brandId = $row['brand_id'];
-                if ($row['new_brand'] !== null) {
-                    $brandKey = ProductImportWorkbook::key($row['new_brand']);
-                    if (! isset($newBrands[$brandKey])) {
-                        $newBrands[$brandKey] = ProductBrands::create([
-                            'Product_Brand_Code' => CodeGenerator::createCode('BRND', 'Products_Brands_Master_T', 'Product_Brand_Code'),
-                            'Products_Brands_Name' => $row['new_brand'], 'Products_Brands_Name_Ar' => null,
-                            'Created_By' => $actor->id, 'Created_Date' => now(),
-                        ])->id;
-                    }
-                    $brandId = $newBrands[$brandKey];
-                }
                 if ($row['action'] !== 'add') {
-                    $row['brand_id'] = $brandId;
                     $updates[] = $this->updateProduct($row, $actor, $job->id);
                     continue;
                 }
                 $product = ProductMaster::create([
                     'Product_Code' => CodeGenerator::createCode('PROD', 'Products_Master_T', 'Product_Code'),
                     'Product_Department_Id' => $row['category']['department_id'], 'Product_Sub_Department_Id' => $row['category']['sub_id'],
-                    'Product_Sub_Sub_Department_Id' => $row['category']['id'], 'Product_Type_Id' => $row['type_id'], 'Product_Brand_Id' => $brandId,
+                    'Product_Sub_Sub_Department_Id' => $row['category']['id'], 'Product_Type_Id' => $row['type_id'], 'Product_Brand_Id' => $row['brand_id'],
                     'Product_Name' => $row['name'], 'Product_Name_Ar' => '', 'Product_Description' => $row['description'],
                     'Product_Sku' => $row['sku'], 'Product_Price' => $row['price'], 'Minimum_Selling_Price' => $row['minimum'], 'Product_Cost' => $row['cost'],
                     'Product_Stock' => $row['stock'], 'Status' => $row['stock'] > 0 ? 'available' : 'out_of_stock',
@@ -112,9 +94,9 @@ class ProductImportService
                 ]);
                 $ids[] = $product->id;
             }
-            $payload['undo'] = $this->undo->capture($ids, array_values($newBrands));
+            $payload['undo'] = $this->undo->capture($ids, []);
             $payload['undo']['updates'] = $updates;
-            $result = ['updated' => $analysis['summary']['update'], 'restored' => $analysis['summary']['restore'], 'job_id' => $job->id, 'created' => count($ids), 'product_ids' => $ids, 'brands_created' => count($newBrands), 'active' => false, 'idempotent' => false, 'undo_available' => true];
+            $result = ['updated' => $analysis['summary']['update'], 'restored' => $analysis['summary']['restore'], 'job_id' => $job->id, 'created' => count($ids), 'product_ids' => $ids, 'brands_created' => 0, 'active' => false, 'idempotent' => false, 'undo_available' => true];
             DB::table('Product_Import_Jobs_T')->where('id', $job->id)->update(['Status' => 'committed', 'Payload' => json_encode($payload, JSON_THROW_ON_ERROR), 'Result' => json_encode($result, JSON_THROW_ON_ERROR), 'Committed_At' => now(), 'updated_at' => now()]);
 
             return $result;
@@ -130,6 +112,10 @@ class ProductImportService
         if (array_key_exists('previous_brand', $row)) {
             $fields[] = 'Product_Brand_Id';
             $changes['Product_Brand_Id'] = $row['brand_id'];
+        }
+        if (! empty($row['attach_barcode'])) {
+            $fields[] = 'Inhouse_Barcode_Source';
+            $changes['Inhouse_Barcode_Source'] = $row['barcode'];
         }
         if (! empty($row['fill_missing_sku'])) {
             $fields[] = 'Product_Sku';
