@@ -4,6 +4,7 @@ namespace Tests\Unit\Products;
 
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
@@ -38,9 +39,10 @@ class SpecificationVisibilityTest extends TestCase
             $t->timestamps();
             $t->foreign('product_specification_description_id')->references('id')->on('Product_Specification_Description_T')->cascadeOnDelete();
         });
-        foreach (['Product_Specification_Product_T', 'Product_Specification_Product_Temp_T'] as $table) {
-            Schema::create($table, function (Blueprint $t) {
+        foreach (['Product_Specification_Product_T' => 'Product_Id', 'Product_Specification_Product_Temp_T' => 'Product_Temporary_Id'] as $table => $productKey) {
+            Schema::create($table, function (Blueprint $t) use ($productKey) {
                 $t->id();
+                $t->unsignedBigInteger($productKey)->nullable();
                 $t->foreignId('product_specification_value_id')->nullable()->constrained('Product_Specification_Value_T');
             });
         }
@@ -125,7 +127,8 @@ class SpecificationVisibilityTest extends TestCase
         $body = ['sub_sub_category_id' => 1, 'specs' => [['id' => 2, 'name' => 'Changed', 'input_type' => 'select']]];
 
         $this->putJson('/api/product-specifications/bulk', $body + ['remove_value_ids' => [$free, $used]])
-            ->assertConflict()->assertJsonPath('message', 'A product uses “220V”. Remove or replace it on the product first, then try again.');
+            ->assertConflict()->assertJsonPath('message', 'A product uses “220V”. Remove or replace it on the product first, then try again.')
+            ->assertJsonPath('specification_value.id', $used)->assertJsonPath('specification_value.value', '220V');
         $this->putJson('/api/product-specifications/bulk', $body + ['remove_value_ids' => [$free], 'remove_description_ids' => [1]])
             ->assertConflict();
         $this->deleteJson('/api/product-specifications/1')->assertConflict();
@@ -144,5 +147,44 @@ class SpecificationVisibilityTest extends TestCase
             BEGIN INSERT INTO Product_Specification_Product_T (product_specification_value_id) VALUES (OLD.id); END');
         $this->deleteJson('/api/product-specification-values/1')->assertConflict();
         $this->assertDatabaseHas('Product_Specification_Value_T', ['value' => '220V']);
+    }
+
+    public function test_usage_identifies_every_assigned_product_and_respects_submission_permissions(): void
+    {
+        foreach (['Products_Master_T' => 'Product_Code', 'Products_Temporary_T' => 'Temp_Product_Code'] as $table => $code) {
+            Schema::create($table, function (Blueprint $t) use ($code) {
+                $t->id();
+                $t->string('Product_Name');
+                $t->string($code);
+                $t->string('Product_Sku')->nullable();
+                $t->softDeletes();
+            });
+        }
+        DB::table('Product_Specification_Value_T')->insert(['product_specification_description_id' => 1, 'value' => '220V']);
+        for ($id = 1; $id <= 23; $id++) {
+            DB::table('Products_Master_T')->insert(['id' => $id, 'Product_Name' => 'Motor', 'Product_Code' => "P{$id}", 'Product_Sku' => "SKU{$id}", 'deleted_at' => $id === 1 ? now() : null]);
+            if ($id <= 21) {
+                DB::table('Product_Specification_Product_T')->insert(['product_specification_value_id' => 1, 'Product_Id' => $id]);
+            }
+        }
+        DB::table('Products_Temporary_T')->insert(['id' => 1, 'Product_Name' => 'Vendor motor', 'Temp_Product_Code' => 'TEMP1']);
+        DB::table('Product_Specification_Product_Temp_T')->insert(['product_specification_value_id' => 1, 'Product_Temporary_Id' => 1]);
+
+        $url = '/api/product-specification-values/1/products';
+        $this->getJson($url)->assertForbidden();
+        Gate::define('view products description', fn () => true);
+        $first = $this->getJson($url)->assertOk()->assertJsonPath('total', 21)->assertJsonCount(20, 'products')
+            ->assertJsonPath('products.0.sku', 'SKU1')->assertJsonPath('restricted_submissions', true)
+            ->assertJsonPath('can_edit_catalogue', false)->json();
+        $this->assertNotNull($first['products'][0]['deleted_at']);
+        $this->getJson($url.'?page=2')->assertOk()->assertJsonCount(1, 'products')->assertJsonPath('products.0.code', 'P21');
+
+        Gate::define('vendor requests', fn () => true);
+        Gate::define('product activation', fn () => true);
+        $this->getJson($url.'?page=2')->assertOk()->assertJsonPath('total', 22)->assertJsonCount(2, 'products')
+            ->assertJsonPath('products.1.kind', 'submission')->assertJsonPath('products.1.code', 'TEMP1')
+            ->assertJsonPath('restricted_submissions', false)->assertJsonPath('can_edit_catalogue', true);
+        $this->getJson($url.'?page=0')->assertUnprocessable();
+        $this->getJson('/api/product-specification-values/999/products')->assertNotFound();
     }
 }

@@ -362,6 +362,8 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
         Route::post('/product-specifications/bulk', 'store');
         Route::delete('/product-specifications/{id}', 'destroy');
         Route::delete('/product-specification-values/{id}', 'destroyValue');
+        Route::get('/product-specification-values/{value}/products', 'valueUsage')
+            ->whereNumber('value')->middleware('can:view products description');
     });
 
     Route::controller(ProductSubSubDepartmentController::class)->group(function () {

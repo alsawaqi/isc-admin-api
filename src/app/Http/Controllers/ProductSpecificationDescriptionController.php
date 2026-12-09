@@ -2,6 +2,8 @@
 
 namespace App\Http\Controllers;
 
+use App\Exceptions\SpecificationValueInUse;
+use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 use Illuminate\Support\Str;
 use Illuminate\Http\Request;
@@ -263,6 +265,33 @@ class ProductSpecificationDescriptionController extends Controller
         return response()->json(['message' => 'Deleted']);
     }
 
+    public function valueUsage(Request $request, ProductSpecificationValue $value)
+    {
+        $request->validate(['page' => ['sometimes', 'integer', 'min:1', 'max:1000000']]);
+        $products = DB::table('Products_Master_T')
+            ->whereIn('id', $value->productSpecs()->select('Product_Id'))
+            ->select(['id', 'Product_Name as name', 'Product_Code as code', 'Product_Sku as sku', 'deleted_at'])
+            ->selectRaw("'catalogue' as kind");
+
+        $canReview = $request->user()->can('vendor requests');
+        if ($canReview) {
+            $products->unionAll(DB::table('Products_Temporary_T')
+                ->whereIn('id', $value->temporaryProductSpecs()->select('Product_Temporary_Id'))
+                ->select(['id', 'Product_Name as name', 'Temp_Product_Code as code'])
+                ->selectRaw("CAST(NULL AS NVARCHAR(255)) as sku, deleted_at, 'submission' as kind"));
+        }
+        $page = DB::query()->fromSub($products, 'used_products')
+            ->orderBy('name')->orderBy('kind')->orderBy('id')->paginate(20);
+
+        return response()->json([
+            'value' => $value->value,
+            'products' => $page->items(), 'page' => $page->currentPage(),
+            'last_page' => $page->lastPage(), 'total' => $page->total(),
+            'restricted_submissions' => !$canReview && $value->temporaryProductSpecs()->exists(),
+            'can_edit_catalogue' => $request->user()->can('product activation'),
+        ]);
+    }
+
     private function deleteDescriptions(Builder $descriptions): void
     {
         // Delete values first so a cascading header delete cannot remove their product assignments.
@@ -273,14 +302,23 @@ class ProductSpecificationDescriptionController extends Controller
 
     private function deleteValues(Builder $values): void
     {
-        $usedValue = (clone $values)->where(fn ($q) => $q->has('productSpecs')->orHas('temporaryProductSpecs'))
-            ->orderBy('id')->value('value');
+        $used = (clone $values)->where(fn ($q) => $q->has('productSpecs')->orHas('temporaryProductSpecs'))
+            ->orderBy('id');
+        $usedValue = $used->first(['id', 'value']);
         if ($usedValue !== null) {
-            abort(409, "A product uses “{$usedValue}”. Remove or replace it on the product first, then try again.");
+            throw new SpecificationValueInUse($usedValue);
         }
 
         // A product can acquire the value between the lookup and the delete.
-        $this->deleteOrConflict($values, 'a specification value you tried to delete');
+        try {
+            $this->deleteOrConflict($values, 'a specification value you tried to delete');
+        } catch (HttpExceptionInterface $e) {
+            $usedValue = $used->first(['id', 'value']);
+            if ($usedValue !== null) {
+                throw new SpecificationValueInUse($usedValue);
+            }
+            throw $e;
+        }
     }
 
     private function deleteOrConflict(Builder $rows, string $subject): void
