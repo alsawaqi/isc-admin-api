@@ -6,6 +6,8 @@ namespace App\Http\Controllers;
 use Illuminate\Support\Str;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Eloquent\Builder;
+use Illuminate\Database\QueryException;
 
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Auth;
@@ -117,7 +119,7 @@ class ProductSpecificationDescriptionController extends Controller
 
         try {
             $descs = ProductSpecificationDescription::with(['values' => function ($q) {
-                $q->orderBy('value');
+                $q->withCount(['productSpecs', 'temporaryProductSpecs'])->orderBy('value');
             }])
                 ->where('product_sub_sub_department_id', $request->sub_sub_category_id)
                 ->get();
@@ -134,7 +136,10 @@ class ProductSpecificationDescriptionController extends Controller
                 'show_in_filters' => (bool) $d->is_active,
                 'show_in_table' => (bool) $d->show_in_table,
                 'sort_order' => (int) ($d->sort_order ?? 0),
-                'values'     => $d->values->map(fn($v) => ['id' => $v->id, 'value' => $v->value])->values(),
+                'values'     => $d->values->map(fn($v) => [
+                    'id' => $v->id, 'value' => $v->value,
+                    'in_use' => $v->product_specs_count > 0 || $v->temporary_product_specs_count > 0,
+                ])->values(),
             ]);
         } catch (\Throwable $e) {
             Log::error('tree error', ['msg' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
@@ -170,10 +175,13 @@ class ProductSpecificationDescriptionController extends Controller
         DB::transaction(function () use ($validated) {
             // 1) Deletes first (values, then descriptions)
             if (!empty($validated['remove_value_ids'])) {
-                ProductSpecificationValue::whereIn('id', $validated['remove_value_ids'])->delete();
+                $values = ProductSpecificationValue::whereKey($validated['remove_value_ids'])
+                    ->whereHas('description', fn ($q) => $q->where('product_sub_sub_department_id', $validated['sub_sub_category_id']));
+                $this->deleteValues($values);
             }
             if (!empty($validated['remove_description_ids'])) {
-                ProductSpecificationDescription::whereIn('id', $validated['remove_description_ids'])->delete();
+                $this->deleteDescriptions(ProductSpecificationDescription::whereKey($validated['remove_description_ids'])
+                    ->where('product_sub_sub_department_id', $validated['sub_sub_category_id']));
             }
 
             // 2) Upsert descriptions + values
@@ -243,13 +251,49 @@ class ProductSpecificationDescriptionController extends Controller
 
     public function destroy($id)
     {
-        ProductSpecificationDescription::findOrFail($id)->delete();
+        $description = ProductSpecificationDescription::findOrFail($id);
+        DB::transaction(fn () => $this->deleteDescriptions(ProductSpecificationDescription::whereKey($description->id)));
         return response()->json(['message' => 'Deleted']);
     }
 
     public function destroyValue($id)
     {
-        ProductSpecificationValue::findOrFail($id)->delete();
+        $value = ProductSpecificationValue::findOrFail($id);
+        $this->deleteValues(ProductSpecificationValue::whereKey($value->id));
         return response()->json(['message' => 'Deleted']);
+    }
+
+    private function deleteDescriptions(Builder $descriptions): void
+    {
+        // Delete values first so a cascading header delete cannot remove their product assignments.
+        $values = ProductSpecificationValue::whereIn('product_specification_description_id', (clone $descriptions)->select('id'));
+        $this->deleteValues($values);
+        $this->deleteOrConflict($descriptions, 'this specification');
+    }
+
+    private function deleteValues(Builder $values): void
+    {
+        $usedValue = (clone $values)->where(fn ($q) => $q->has('productSpecs')->orHas('temporaryProductSpecs'))
+            ->orderBy('id')->value('value');
+        if ($usedValue !== null) {
+            abort(409, "A product uses “{$usedValue}”. Remove or replace it on the product first, then try again.");
+        }
+
+        // A product can acquire the value between the lookup and the delete.
+        $this->deleteOrConflict($values, 'a specification value you tried to delete');
+    }
+
+    private function deleteOrConflict(Builder $rows, string $subject): void
+    {
+        try {
+            $rows->delete();
+        } catch (QueryException $e) {
+            // SQL Server reports FK conflicts as 547. SQLite uses 19 for several constraints.
+            $code = (int) ($e->errorInfo[1] ?? 0);
+            if ($code === 547 || ($code === 19 && str_contains($e->getMessage(), 'FOREIGN KEY constraint failed'))) {
+                abort(409, "A product uses {$subject}. Remove or replace it on the product first, then try again.");
+            }
+            throw $e;
+        }
     }
 }

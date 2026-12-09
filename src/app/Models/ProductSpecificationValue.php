@@ -23,4 +23,9 @@ class ProductSpecificationValue extends Model
     {
         return $this->hasMany(ProductSpecificationProduct::class, 'product_specification_value_id');
     }
+
+    public function temporaryProductSpecs()
+    {
+        return $this->hasMany(ProductSpecificationTemp::class, 'product_specification_value_id');
+    }
 }

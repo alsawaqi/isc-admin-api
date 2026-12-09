@@ -36,7 +36,14 @@ class SpecificationVisibilityTest extends TestCase
             $t->string('normalized_value')->nullable();
             $t->string('slug')->nullable();
             $t->timestamps();
+            $t->foreign('product_specification_description_id')->references('id')->on('Product_Specification_Description_T')->cascadeOnDelete();
         });
+        foreach (['Product_Specification_Product_T', 'Product_Specification_Product_Temp_T'] as $table) {
+            Schema::create($table, function (Blueprint $t) {
+                $t->id();
+                $t->foreignId('product_specification_value_id')->nullable()->constrained('Product_Specification_Value_T');
+            });
+        }
         foreach ([true, false] as $active) {
             DB::table('Product_Specification_Description_T')->insert(['product_sub_sub_department_id' => 1, 'Product_Specification_Description_Name' => $active ? 'Legacy active' : 'Legacy inactive', 'is_active' => $active]);
         }
@@ -87,5 +94,55 @@ class SpecificationVisibilityTest extends TestCase
         $this->postJson('/api/product-specifications/bulk', ['sub_sub_category_id' => 1, 'specs' => [$spec]])->assertCreated();
         $this->getJson('/api/product-specification?sub_sub_category_id=1')->assertJsonPath('2.show_in_filters', true)->assertJsonPath('2.show_in_table', true);
         $this->postJson('/api/product-specifications/bulk', ['sub_sub_category_id' => 1, 'specs' => [[...$spec, 'show_in_table' => 'invalid']]])->assertUnprocessable();
+    }
+
+    public function test_editor_shows_usage_and_prevents_deleting_catalogue_and_draft_values(): void
+    {
+        $values = DB::table('Product_Specification_Value_T');
+        foreach (['220V', '24V', '48V'] as $value) {
+            $values->insert(['product_specification_description_id' => 1, 'value' => $value]);
+        }
+        DB::table('Product_Specification_Product_T')->insert(['product_specification_value_id' => 1]);
+        DB::table('Product_Specification_Product_Temp_T')->insert(['product_specification_value_id' => 2]);
+
+        $this->getJson('/api/product-specification?sub_sub_category_id=1')->assertOk()
+            ->assertJsonPath('0.values.0.in_use', true)->assertJsonPath('0.values.1.in_use', true)
+            ->assertJsonPath('0.values.2.in_use', false);
+        foreach ([1 => '220V', 2 => '24V'] as $id => $value) {
+            $this->deleteJson("/api/product-specification-values/{$id}")->assertConflict()
+                ->assertJsonPath('message', "A product uses “{$value}”. Remove or replace it on the product first, then try again.");
+        }
+        $this->deleteJson('/api/product-specification-values/3')->assertOk();
+        $this->assertDatabaseCount('Product_Specification_Value_T', 2);
+    }
+
+    public function test_conflict_rolls_back_bulk_edits_and_preserves_product_assignments(): void
+    {
+        $values = DB::table('Product_Specification_Value_T');
+        $used = $values->insertGetId(['product_specification_description_id' => 1, 'value' => '220V']);
+        $free = $values->insertGetId(['product_specification_description_id' => 2, 'value' => '48V']);
+        DB::table('Product_Specification_Product_T')->insert(['product_specification_value_id' => $used]);
+        $body = ['sub_sub_category_id' => 1, 'specs' => [['id' => 2, 'name' => 'Changed', 'input_type' => 'select']]];
+
+        $this->putJson('/api/product-specifications/bulk', $body + ['remove_value_ids' => [$free, $used]])
+            ->assertConflict()->assertJsonPath('message', 'A product uses “220V”. Remove or replace it on the product first, then try again.');
+        $this->putJson('/api/product-specifications/bulk', $body + ['remove_value_ids' => [$free], 'remove_description_ids' => [1]])
+            ->assertConflict();
+        $this->deleteJson('/api/product-specifications/1')->assertConflict();
+        $this->assertDatabaseCount('Product_Specification_Value_T', 2);
+        $this->assertDatabaseHas('Product_Specification_Product_T', ['product_specification_value_id' => $used]);
+        $this->assertDatabaseMissing('Product_Specification_Description_T', ['Product_Specification_Description_Name' => 'Changed']);
+        DB::table('Product_Specification_Product_T')->where('product_specification_value_id', $used)->delete();
+        $this->putJson('/api/product-specifications/bulk', $body + ['remove_value_ids' => [$used]])->assertOk();
+        $this->assertDatabaseMissing('Product_Specification_Value_T', ['id' => $used]);
+    }
+
+    public function test_a_reference_added_during_delete_returns_a_conflict(): void
+    {
+        DB::table('Product_Specification_Value_T')->insert(['product_specification_description_id' => 1, 'value' => '220V']);
+        DB::unprepared('CREATE TRIGGER link_before_delete BEFORE DELETE ON Product_Specification_Value_T
+            BEGIN INSERT INTO Product_Specification_Product_T (product_specification_value_id) VALUES (OLD.id); END');
+        $this->deleteJson('/api/product-specification-values/1')->assertConflict();
+        $this->assertDatabaseHas('Product_Specification_Value_T', ['value' => '220V']);
     }
 }
