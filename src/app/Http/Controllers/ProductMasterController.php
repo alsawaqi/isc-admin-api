@@ -385,7 +385,15 @@ class ProductMasterController extends Controller
     private function updateProductAndOffer(Request $request, ProductMaster $productmaster)
     {
         $productmaster = ProductMaster::whereKey($productmaster->id)->lockForUpdate()->firstOrFail();
+        // Older edit pages post the original Arabic name plus this edited, differently cased key.
+        if ($request->has('Product_Name_ar')) {
+            $request->merge(['Product_Name_Ar' => $request->input('Product_Name_ar')]);
+        }
         $request->validate([
+            'Product_Name'          => ['sometimes', 'required', 'string', 'max:255'],
+            'Product_Name_Ar'       => ['nullable', 'string', 'max:255'],
+            'Product_Description'   => ['nullable', 'string'],
+            'Weight_Kg'             => ['nullable', 'numeric', 'min:0', 'max:9999999.999', 'decimal:0,3'],
             'price'                 => ['nullable', 'numeric'],
             'cost'                  => ['nullable', 'numeric', 'min:0'],
             'minimum_selling_price' => ['nullable', 'numeric', 'min:0'],
@@ -405,7 +413,14 @@ class ProductMasterController extends Controller
         // through makes Eloquent try UPDATE ... SET [bulk_prices] = Array.
         $selectedOffer = VendorOffers::ready() && $request->filled('vendor_offer_id') ? $this->selectedOffer($request, $productmaster, true) : null;
         $offerChanges = [];
-        $data = $request->except(['expected_stock', 'vendor_offer_id', 'Vendor_Offer_Id', 'Seller_Name', 'Offer_Is_Active', 'id', 'created_at', 'updated_at', 'deleted_at', 'Is_Active', 'is_active', 'bulk_prices', 'bulkPrices', 'Bulk_Prices']);
+        $data = $request->except(['Product_Name_ar', 'expected_stock', 'vendor_offer_id', 'Vendor_Offer_Id', 'Seller_Name', 'Offer_Is_Active', 'id', 'created_at', 'updated_at', 'deleted_at', 'Is_Active', 'is_active', 'bulk_prices', 'bulkPrices', 'Bulk_Prices']);
+
+        // Imported products store blank text as an empty string in these NOT NULL columns.
+        foreach (['Product_Name_Ar', 'Product_Description'] as $column) {
+            if (array_key_exists($column, $data) && $data[$column] === null) {
+                $data[$column] = '';
+            }
+        }
 
         // Accept the admin-UI friendly keys and map them to real columns.
         $aliases = [
