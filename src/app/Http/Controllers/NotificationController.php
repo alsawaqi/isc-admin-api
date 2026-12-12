@@ -10,6 +10,8 @@ use Illuminate\Http\Request;
 
 class NotificationController extends Controller
 {
+    private const NEW_ORDER = 'App\\Notifications\\NewOrder';
+
     private function visibleNotifications(Request $request): Builder
     {
         $admin = $request->user();
@@ -20,7 +22,7 @@ class NotificationController extends Controller
             ->where('notifiable_id', $admin->id);
 
         if (! AdminOrderNotifications::allowed($admin)) {
-            $query->where('type', '<>', 'App\\Notifications\\NewOrder');
+            $query->where('type', '<>', self::NEW_ORDER);
         }
 
         return $query;
@@ -30,6 +32,7 @@ class NotificationController extends Controller
     {
         $rows = $this->visibleNotifications($request)
             ->orderByDesc('created_at')
+            ->orderByDesc('id')
             ->limit(20)
             ->get();
 
@@ -38,6 +41,7 @@ class NotificationController extends Controller
 
             return [
                 'id' => $n->id,
+                'is_new_order' => $n->type === self::NEW_ORDER,
                 'title' => $data['title'] ?? 'Notification',
                 'message' => $data['message'] ?? null,
                 'order_id' => $data['order_id'] ?? null,
@@ -49,16 +53,22 @@ class NotificationController extends Controller
 
         return response()->json([
             'data' => $notifications,
-        ]);
+        ])->header('Cache-Control', 'private, no-store');
     }
 
     public function markAllRead(Request $request)
     {
-        $this->visibleNotifications($request)
-            ->whereNull('read_at')
-            ->update([
-                'read_at' => now(),
-            ]);
+        $validated = $request->validate([
+            'ids' => ['sometimes', 'array', 'list', 'max:20'],
+            'ids.*' => ['required', 'uuid'],
+        ]);
+
+        $unread = $this->visibleNotifications($request)->whereNull('read_at');
+        // Older clients omit ids. An explicit list covers only the displayed snapshot.
+        if (isset($validated['ids'])) {
+            $unread->whereIn('id', $validated['ids']);
+        }
+        $unread->update(['read_at' => now()]);
 
         return response()->json(['status' => 'ok']);
     }

@@ -7,9 +7,7 @@ use App\Models\SecurityPermission;
 use App\Models\SecurityRole;
 use App\Models\User;
 use Illuminate\Database\Eloquent\Collection;
-use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Schema;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\TestCase;
 
@@ -21,10 +19,7 @@ final class AdminOrderNotificationsTest extends TestCase
 
         config(['database.default' => 'sqlite', 'database.connections.sqlite.database' => ':memory:', 'database.connections.sqlite.url' => null]);
         DB::purge('sqlite');
-        Schema::create('Secx_Admin_User_Master_T', fn (Blueprint $table) => $table->id());
-        DB::table('Secx_Admin_User_Master_T')->insert([['id' => 7], ['id' => 8]]);
         (require database_path('migrations/2025_03_13_123350_create_notificaitons_table.php'))->up();
-        (require database_path('migrations/2025_11_15_122229_conx__notifications__devices_table.php'))->up();
     }
 
     private function signIn(int $id, string $permission, ?int $blocked = null, bool $viaRole = false): void
@@ -54,19 +49,6 @@ final class AdminOrderNotificationsTest extends TestCase
     {
         $this->getJson('/api/notifications')->assertUnauthorized();
         $this->postJson('/api/notifications/mark-as-read')->assertUnauthorized();
-        $this->postJson('/api/notification-devices')->assertUnauthorized();
-        $this->postJson('/api/notification-devices/disable')->assertUnauthorized();
-    }
-
-    public function test_invalid_device_metadata_cannot_displace_an_existing_device(): void
-    {
-        $this->signIn(7, 'orders placed');
-        $this->postJson('/api/notification-devices', ['device_id' => 'shared'])->assertOk();
-        $this->signIn(8, 'order delivery');
-        $this->postJson('/api/notification-devices', ['device_id' => 'shared', 'browser_version' => str_repeat('x', 51)])
-            ->assertUnprocessable()->assertJsonValidationErrors('browser_version');
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 7, 'Is_Enabled' => true]);
-        $this->assertDatabaseCount('Conx_Notification_Devices_T', 1);
     }
 
     #[TestWith(['orders', null])]
@@ -79,55 +61,91 @@ final class AdminOrderNotificationsTest extends TestCase
         $other = $this->notice(7, 'App\\Notifications\\Support');
         $order = $this->notice(7);
 
-        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $other->id);
+        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $other->id)
+            ->assertJsonPath('data.0.is_new_order', false);
         $this->postJson('/api/notifications/mark-as-read')->assertOk();
         $this->assertNotNull($other->fresh()->read_at);
         $this->assertNull($order->fresh()->read_at);
-
-        $this->postJson('/api/notification-devices', ['device_id' => 'browser'])->assertForbidden();
-        $this->assertDatabaseCount('Conx_Notification_Devices_T', 0);
     }
 
     #[TestWith(['orders placed', false])]
     #[TestWith(['order delivery', true])]
-    public function test_order_readers_receive_only_their_own_notices_and_interest(string $permission, bool $viaRole): void
+    public function test_order_readers_receive_only_their_own_notices(string $permission, bool $viaRole): void
     {
         $this->signIn(7, $permission, 0, $viaRole);
         $own = $this->notice(7);
         $anotherAdmin = $this->notice(8);
         $anotherModel = $this->notice(7, owner: 'App\\Models\\Customer');
 
-        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $own->id);
+        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $own->id)
+            ->assertJsonPath('data.0.is_new_order', true);
         $this->postJson('/api/notifications/mark-as-read')->assertOk();
         $this->assertNotNull($own->fresh()->read_at);
         $this->assertNull($anotherAdmin->fresh()->read_at);
         $this->assertNull($anotherModel->fresh()->read_at);
-
-        $this->postJson('/api/notification-devices', ['device_id' => 'browser', 'user_id' => 8])
-            ->assertOk()->assertJsonPath('interest', 'admin-orders-'.hash('sha256', '7:browser'));
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 7, 'Beams_Device_Id' => 'browser', 'Is_Enabled' => true]);
     }
 
-    public function test_reassigning_a_browser_disables_the_previous_owner_but_preserves_other_devices_and_revoked_cleanup(): void
+    public function test_marking_a_snapshot_leaves_later_orders_and_other_accounts_untouched(): void
     {
         $this->signIn(7, 'orders placed');
-        $this->postJson('/api/notification-devices', ['device_id' => 'shared'])->assertOk();
-        $this->postJson('/api/notification-devices', ['device_id' => 'personal'])->assertOk();
+        $shown = $this->notice(7);
+        $later = $this->notice(7);
+        $anotherAdmin = $this->notice(8);
+        $anotherModel = $this->notice(7, owner: 'App\\Models\\Customer');
+        $ids = [$shown->id, $anotherAdmin->id, $anotherModel->id];
 
-        $this->signIn(8, 'order delivery');
-        $response = $this->postJson('/api/notification-devices', ['device_id' => 'shared'])->assertOk();
-        $this->postJson('/api/notification-devices', ['device_id' => 'shared'])
-            ->assertOk()->assertJsonPath('id', $response->json('id'))
-            ->assertJsonPath('interest', 'admin-orders-'.hash('sha256', '8:shared'));
-        $this->assertDatabaseCount('Conx_Notification_Devices_T', 3);
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 7, 'Beams_Device_Id' => 'shared', 'Is_Enabled' => false]);
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 7, 'Beams_Device_Id' => 'personal', 'Is_Enabled' => true]);
+        $this->postJson('/api/notifications/mark-as-read', ['ids' => $ids])->assertOk();
+        $readAt = $shown->fresh()->read_at;
+        $this->assertNotNull($readAt);
+        $this->travel(1)->minute();
+        $this->postJson('/api/notifications/mark-as-read', ['ids' => $ids])->assertOk();
+        $this->assertEquals($readAt, $shown->fresh()->read_at);
+        $this->assertNull($later->fresh()->read_at);
+        $this->assertNull($anotherAdmin->fresh()->read_at);
+        $this->assertNull($anotherModel->fresh()->read_at);
+    }
+
+    public function test_access_is_checked_again_when_marking_ids_after_order_permission_is_revoked(): void
+    {
+        $this->signIn(7, 'orders placed');
+        $order = $this->notice(7);
+        $other = $this->notice(7, 'App\\Notifications\\Support');
+        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(2, 'data');
 
         $this->signIn(7, 'dashboard');
-        $this->postJson('/api/notification-devices/disable', ['device_id' => 'shared'])->assertOk();
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 8, 'Is_Enabled' => true]);
-        $this->signIn(8, 'dashboard');
-        $this->postJson('/api/notification-devices/disable', ['device_id' => 'shared'])->assertOk();
-        $this->assertDatabaseHas('Conx_Notification_Devices_T', ['User_Id' => 8, 'Is_Enabled' => false]);
+        $this->postJson('/api/notifications/mark-as-read', ['ids' => [$order->id, $other->id]])->assertOk();
+        $this->assertNull($order->fresh()->read_at);
+        $this->assertNotNull($other->fresh()->read_at);
+        $this->getJson('/api/notifications')->assertOk()->assertJsonCount(1, 'data')->assertJsonPath('data.0.id', $other->id);
+    }
+
+    public function test_a_full_page_can_be_marked_without_marking_older_or_newer_notices(): void
+    {
+        $this->signIn(7, 'order delivery');
+        $older = $this->notice(7);
+        $this->travel(1)->minute();
+        for ($i = 0; $i < 20; $i++) {
+            $this->notice(7);
+        }
+
+        $page = $this->getJson('/api/notifications')->assertOk()->assertJsonCount(20, 'data');
+        $newer = $this->notice(7);
+        $this->postJson('/api/notifications/mark-as-read', ['ids' => array_column($page->json('data'), 'id')])->assertOk();
+
+        $this->assertSame(20, ConxDatabaseNotification::query()->whereNotNull('read_at')->count());
+        $this->assertNull($older->fresh()->read_at);
+        $this->assertNull($newer->fresh()->read_at);
+    }
+
+    public function test_empty_or_invalid_ids_never_fall_back_to_marking_everything(): void
+    {
+        $this->signIn(7, 'orders placed');
+        $own = $this->notice(7);
+
+        $this->postJson('/api/notifications/mark-as-read', ['ids' => []])->assertOk();
+        foreach ([null, $own->id, ['not-a-uuid'], array_fill(0, 21, $own->id)] as $ids) {
+            $this->postJson('/api/notifications/mark-as-read', ['ids' => $ids])->assertUnprocessable();
+        }
+        $this->assertNull($own->fresh()->read_at);
     }
 }

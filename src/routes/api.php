@@ -16,7 +16,6 @@ use App\Http\Controllers\HeavyVehicleController;
 use App\Http\Controllers\LocationsController;
 use App\Http\Controllers\LoyalityPointsController;
 use App\Http\Controllers\NotificationController;
-use App\Http\Controllers\NotificationDeviceController;
 use App\Http\Controllers\OperationsReportController;
 use App\Http\Controllers\OrdersPlacedController;
 use App\Http\Controllers\ProductBrandsController;
@@ -106,11 +105,6 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     // Vendor Users CRUD
     Route::get('/vendor-users', [VendorUserController::class, 'index']);
     Route::post('/vendor-users', [VendorUserController::class, 'store']);
-
-    Route::controller(NotificationDeviceController::class)->group(function () {
-        Route::post('/notification-devices', 'storeOrUpdate');
-        Route::post('/notification-devices/disable', 'disableCurrentDevice');
-    });
 
     Route::controller(SupportTicketAdminController::class)->group(function () {
         Route::get('/admin/support-tickets', 'index');
