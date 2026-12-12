@@ -1,19 +1,34 @@
 <?php
 
 namespace App\Http\Controllers;
+
 use App\Models\ConxDatabaseNotification;
+use App\Models\User;
+use App\Support\Notifications\AdminOrderNotifications;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Http\Request;
 
 class NotificationController extends Controller
 {
+    private function visibleNotifications(Request $request): Builder
+    {
+        $admin = $request->user();
+        abort_unless($admin instanceof User, 403);
+
+        $query = ConxDatabaseNotification::query()
+            ->where('notifiable_type', 'App\\Models\\Admin')
+            ->where('notifiable_id', $admin->id);
+
+        if (! AdminOrderNotifications::allowed($admin)) {
+            $query->where('type', '<>', 'App\\Notifications\\NewOrder');
+        }
+
+        return $query;
+    }
+
     public function index(Request $request)
     {
-        // Adjust guard/model to your admin
-        $admin = $request->user(); // or $request->user('admin');
-
-        $rows = ConxDatabaseNotification::query()
-            ->where('notifiable_type', 'App\\Models\\Admin')
-            ->where('notifiable_id', $admin->id)
+        $rows = $this->visibleNotifications($request)
             ->orderByDesc('created_at')
             ->limit(20)
             ->get();
@@ -22,12 +37,12 @@ class NotificationController extends Controller
             $data = is_array($n->data) ? $n->data : json_decode($n->data ?? '{}', true);
 
             return [
-                'id'         => $n->id,
-                'title'      => $data['title']   ?? 'Notification',
-                'message'    => $data['message'] ?? null,
-                'order_id'   => $data['order_id'] ?? null,
-                'url'        => $data['url'] ?? null,
-                'read_at'    => $n->read_at,
+                'id' => $n->id,
+                'title' => $data['title'] ?? 'Notification',
+                'message' => $data['message'] ?? null,
+                'order_id' => $data['order_id'] ?? null,
+                'url' => $data['url'] ?? null,
+                'read_at' => $n->read_at,
                 'created_at' => $n->created_at?->toIso8601String(),
             ];
         });
@@ -39,11 +54,7 @@ class NotificationController extends Controller
 
     public function markAllRead(Request $request)
     {
-        $admin = $request->user(); // or user('admin')
-
-        ConxDatabaseNotification::query()
-            ->where('notifiable_type', 'App\\Models\\Admin')
-            ->where('notifiable_id', $admin->id)
+        $this->visibleNotifications($request)
             ->whereNull('read_at')
             ->update([
                 'read_at' => now(),
