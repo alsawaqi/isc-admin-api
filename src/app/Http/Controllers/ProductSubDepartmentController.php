@@ -4,7 +4,9 @@ namespace App\Http\Controllers;
 
 use App\Models\ProductDepartments;
 use App\Models\ProductSubDepartment;
+use App\Services\CatalogEntryCreator;
 use App\Services\ProductHierarchyManualAllocationService;
+use App\Support\HierarchyName;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
@@ -49,29 +51,38 @@ class ProductSubDepartmentController extends Controller
 
     public function store(Request $request, ProductHierarchyManualAllocationService $allocator)
     {
-        $imagePath = null;
-        $imageSize = null;
-        $imageExtension = null;
-        $imageType = null;
+        $request->validate([
+            'product_department_id' => 'required|integer|exists:Products_Departments_T,id',
+            'name' => 'required|string|max:255',
+            'namear' => 'nullable|string|max:255',
+            'file' => 'nullable|file',
+        ]);
 
-        if ($request->hasFile('file')) {
-            $file = $request->file('file');
-            $path = Storage::disk('uploads')->put('subdepartment', $file, 'public');
-            $imagePath = $path;
-            $imageSize = $file->getSize();
-            $imageExtension = $file->getClientOriginalExtension();
-            $imageType = $file->getMimeType();
+        $parentId = (int) $request->product_department_id;
+        $name = HierarchyName::display($request->name);
+        if ($name === '') {
+            throw \Illuminate\Validation\ValidationException::withMessages(['name' => 'Enter a subcategory name.']);
         }
 
-        $allocator->createSubDepartment((int) $request->product_department_id, [
-            'Sub_Department_Name' => $request->name,
-            'Sub_Department_Name_Ar' => $request->namear,
-            'Image_path' => $imagePath,
-            'Image_Size' => $imageSize,
-            'Image_Extension' => $imageExtension,
-            'Image_Type' => $imageType,
-            'Created_By' => $request->user()->id,
-        ]);
+        $file = $request->file('file');
+        CatalogEntryCreator::create(
+            ProductSubDepartment::query()
+                ->where('Products_Departments_Id', $parentId)
+                ->where('Name_Fingerprint', HierarchyName::fingerprint($name)),
+            'name',
+            'This subcategory already exists under the selected category.',
+            $file,
+            'subdepartment',
+            fn ($path) => $allocator->createSubDepartment($parentId, [
+                'Sub_Department_Name' => $name,
+                'Sub_Department_Name_Ar' => $request->namear,
+                'Image_path' => $path,
+                'Image_Size' => $file?->getSize(),
+                'Image_Extension' => $file?->getClientOriginalExtension(),
+                'Image_Type' => $file?->getMimeType(),
+                'Created_By' => $request->user()->id,
+            ]),
+        );
 
         return response()->json(['message' => 'Product Subcategory created successfully'], 201);
     }

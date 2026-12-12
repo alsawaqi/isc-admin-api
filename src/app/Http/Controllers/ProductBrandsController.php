@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Services\CatalogEntryCreator;
 use Illuminate\Http\Request;
 use App\Models\ProductBrands;
 use App\Helpers\CodeGenerator;
@@ -44,37 +45,35 @@ class ProductBrandsController extends Controller
 
     public function store(Request $request)
     {
-
-    $imagePath = null;
-        $imageSize = null;
-        $imageExtension = null;
-        $imageType = null;
-
-        if ($request->hasFile('file')) {
-            $file = $request->file('file');
-            $path = Storage::disk('uploads')->put('brands', $file, 'public'); // changed to department
-            $imagePath = $path;
-            $imageSize = $file->getSize();
-            $imageExtension = $file->getClientOriginalExtension();
-            $imageType = $file->getMimeType();
-        }
-        $productBrandCode = CodeGenerator::createCode('BRND', 'Products_Brands_Master_T', 'Product_Brand_Code');
-
-        ProductBrands::create([
-            'Product_Brand_Code' => $productBrandCode,
-            'Products_Brands_Name' => $request->name,
-            'Products_Brands_Name_Ar' => $request->name_ar,
-            'Products_Brands_Description' => $request->name,
-            'Created_By' => $request->user()->id,
-            'Created_Date' => now(),
-            'Brands_Image_Path' => $imagePath,
-            'Brands_Size' => $imageSize,
-            'Brands_Extension' => $imageExtension,
-            'Brands_Type' => $imageType
+        $request->validate([
+            'name' => 'required|string|max:255',
+            'name_ar' => 'nullable|string|max:255',
+            'file' => 'nullable|file',
         ]);
 
+        $file = $request->file('file');
+        CatalogEntryCreator::create(
+            ProductBrands::query()->where('Products_Brands_Name', $request->name),
+            'name',
+            'This brand already exists. Use the existing brand or enter a different name.',
+            $file,
+            'brands',
+            fn ($path) => ProductBrands::create([
+                'Product_Brand_Code' => CodeGenerator::createCode('BRND', 'Products_Brands_Master_T', 'Product_Brand_Code'),
+                'Products_Brands_Name' => $request->name,
+                'Products_Brands_Name_Ar' => $request->name_ar,
+                'Products_Brands_Description' => $request->name,
+                'Created_By' => $request->user()->id,
+                'Created_Date' => now(),
+                'Brands_Image_Path' => $path,
+                'Brands_Size' => $file?->getSize(),
+                'Brands_Extension' => $file?->getClientOriginalExtension(),
+                'Brands_Type' => $file?->getMimeType(),
+            ]),
+        );
+
         return response()->json(['message' => 'Product brand created successfully'], 201);
-     }
+    }
 
     public function update(Request $request, ProductBrands $productbrand)
     {
