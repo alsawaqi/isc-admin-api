@@ -403,7 +403,8 @@ private function dashboardRange(Request $request): array
 
 private function previousRange(Carbon $from, Carbon $to): array
 {
-    $days = max(1, $from->diffInDays($to) + 1);
+    // Compare calendar dates so the end-of-day fraction does not add an extra day.
+    $days = max(1, (int) $from->diffInDays($to->copy()->startOfDay()) + 1);
 
     return [
         $from->copy()->subDays($days)->startOfDay(),
