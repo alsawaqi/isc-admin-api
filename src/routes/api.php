@@ -69,7 +69,7 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
 
         return response()->json([
             'id' => $user->id,
-            'name' => $user->name,
+            'name' => $user->name ?? $user->User_Name,
             'email' => $user->email,
             'roles' => $user->getRoleNames(), // returns array of role names
             'permissions' => $user->getAllPermissions()->pluck('name'), // returns array of permission names
